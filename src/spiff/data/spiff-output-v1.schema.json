@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jgagneastro/SPIFF/schemas/spiff-output-v1.schema.json",
+  "title": "SPIFF spectrum product contract",
+  "type": "object",
+  "required": ["schema_name", "schema_version", "status", "pipeline", "products"],
+  "properties": {
+    "schema_name": {"const": "spiff-spectrum-products"},
+    "schema_version": {"const": 1},
+    "status": {"enum": ["complete", "partial", "failed"]},
+    "pipeline": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1}
+      }
+    },
+    "source_provenance": {
+      "type": "object",
+      "properties": {
+        "spherex_ssdc_pipeline_versions": {"type": "array", "items": {"type": "string"}},
+        "spherex_l2_product_versions": {"type": "array", "items": {"type": "string"}},
+        "spherex_psf_calibration_references": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "products": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["object", "null"],
+        "required": ["path", "bytes", "sha256"],
+        "properties": {
+          "path": {"type": "string"},
+          "bytes": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "rows": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
+  }
+}

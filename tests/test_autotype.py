@@ -1,8 +1,9 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-from spiff.autotype import _load_spherex_bins, _load_templates, main
+from spiff.autotype import _load_spherex_bins, _load_templates, _read_csv_spectrum, main
 
 
 def test_local_assets_load() -> None:
@@ -112,3 +113,25 @@ def test_autotype_supports_scipy_only_spiff_csv(tmp_path: Path) -> None:
 
     rc = main(["--csv", str(csv_path), "--bin", "--no-plot", "--no-save-plot"])
     assert rc == 0
+
+
+def test_raw_csv_adapter_preserves_ignored_and_row_method(tmp_path: Path) -> None:
+    raw = pd.DataFrame(
+        {
+            "psf_un_wv_um": [0.744, float("nan")],
+            "psf_un_flux_uJy": [20.0, float("nan")],
+            "psf_un_flux_uJy_err": [2.0, float("nan")],
+            "psf_scipy_wv_um": [0.744, 0.766],
+            "psf_scipy_flux_uJy": [99.0, 21.0],
+            "psf_scipy_flux_uJy_err": [1.0, 2.0],
+            "ignored": [1, 0],
+        }
+    )
+    csv_path = tmp_path / "mixed.csv"
+    raw.to_csv(csv_path, index=False)
+
+    converted = _read_csv_spectrum(str(csv_path))
+
+    assert list(converted["ignored"]) == [1, 0]
+    assert list(converted["fit_method_used"].astype(str)) == ["ultranest", "scipy"]
+    assert np.allclose(converted["flux_ujy"], [20.0, 21.0])

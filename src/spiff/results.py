@@ -16,6 +16,7 @@ from typing import Iterable, Optional
 
 import pandas as pd
 
+from .artifact_io import atomic_write_dataframe
 from .spherex_binning import write_binned_spherex_spectrum_csv
 
 
@@ -62,7 +63,7 @@ def compile_results_csvs(
     if output_csv is None:
         output_csv = str(base / "compiled_results.csv")
 
-    out.to_csv(output_csv, index=False)
+    atomic_write_dataframe(out, output_csv, index=False)
     if write_binned_spectrum:
         if binned_output_csv is None:
             binned_output_csv = str(base / "binned_spectrum.csv")

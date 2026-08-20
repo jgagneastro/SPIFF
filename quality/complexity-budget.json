@@ -1,0 +1,7 @@
+{
+  "files": {
+    "src/spiff/single_fit.py": {"max_function_lines": 1940, "max_broad_catches": 19},
+    "src/spiff/lv2.py": {"max_function_lines": 1220, "max_broad_catches": 102},
+    "src/spiff/autotype.py": {"max_function_lines": 275, "max_broad_catches": 4}
+  }
+}

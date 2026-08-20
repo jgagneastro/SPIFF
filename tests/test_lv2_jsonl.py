@@ -16,4 +16,4 @@ def test_write_row_jsonl_persists_the_emitted_payload() -> None:
     decoded = json.loads(payload)
     assert decoded["obsid"] == "test"
     assert decoded["covariance"] == 1.25
-    assert np.isnan(decoded["flux"])
+    assert decoded["flux"] is None

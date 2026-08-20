@@ -22,6 +22,7 @@ import json as _json
 from typing import Optional, Any
 
 from .spherex_psf_selection import select_spherex_psf
+from .artifact_io import atomic_write_json
 
 try:
     import ultranest
@@ -133,6 +134,23 @@ class FitOutputs:
     psf_un_wv_width_um_err: Optional[float]
     psf_un_chi2: Optional[float]
     psf_un_dof: Optional[int]
+
+
+def _posterior_samples_and_weights(result: object) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if not isinstance(result, dict):
+        return None, None
+    posterior = result.get("posterior")
+    samples = posterior.get("samples") if isinstance(posterior, dict) else None
+    weights = posterior.get("weights") if isinstance(posterior, dict) else None
+    if samples is None:
+        samples = result.get("samples")
+        weights = result.get("weights")
+    if samples is None:
+        return None, None
+    sample_array = np.asarray(samples)
+    weight_array = np.ones(sample_array.shape[0]) if weights is None else np.asarray(weights)
+    return sample_array, weight_array
+
 
 def analyze_file(
     fits_path: str,
@@ -291,8 +309,7 @@ def analyze_file(
         result_dict = asdict(outputs)
         if save_results:
             out_path = Path(results_path) if results_path else Path(f"{fits_path}.results.json")
-            with open(out_path, "w") as f:
-                _json.dump(result_dict, f, indent=2)
+            atomic_write_json(out_path, result_dict)
             if debug:
                 print(f"[INFO] Results saved to {out_path}")
         return result_dict
@@ -877,8 +894,7 @@ def analyze_file(
         result_dict = asdict(outputs)
         if save_results:
             out_path = Path(results_path) if results_path else Path(f"{fits_path}.results.json")
-            with open(out_path, "w") as f:
-                _json.dump(result_dict, f, indent=2)
+            atomic_write_json(out_path, result_dict)
             if debug:
                 print(f"[INFO] Results saved to {out_path}")
 
@@ -1015,8 +1031,8 @@ def analyze_file(
 
         # Convert centroid to full-image pixels and RA/Dec
         if np.isfinite(best_ap['xcen']) and np.isfinite(best_ap['ycen']):
-            x_full_cent = best_ap['xcen'] + x_min if 'x_min' in locals() else best_ap['xcen'] + x0
-            y_full_cent = best_ap['ycen'] + y_min if 'y_min' in locals() else best_ap['ycen'] + y0
+            x_full_cent = best_ap['xcen'] + x0
+            y_full_cent = best_ap['ycen'] + y0
             # Use original WCS on full-frame pixel coords
             sky_cent = wcs.pixel_to_world(x_full_cent + 0.0, y_full_cent + 0.0)
             ra_cent, dec_cent = float(sky_cent.ra.deg), float(sky_cent.dec.deg)
@@ -1660,8 +1676,7 @@ def analyze_file(
 
         if save_results:
             out_path = Path(results_path) if results_path else Path(f"{fits_path}.results.json")
-            with open(out_path, "w") as f:
-                _json.dump(result_dict, f, indent=2)
+            atomic_write_json(out_path, result_dict)
             if debug:
                 print(f"[INFO] Results saved to {out_path}")
 
@@ -1762,6 +1777,7 @@ def analyze_file(
     else:
         result = sampler.run(min_num_live_points=200, dlogz=0.1)
 
+    samples, weights = _posterior_samples_and_weights(result)
     best = result['maximum_likelihood']['point']
     flux, dx, dy = best
     
@@ -1798,7 +1814,7 @@ def analyze_file(
     # Uncertainties: prefer posterior samples if available; otherwise fall back to dx_sig/dy_sig
     wv_mu_ml = wv_um_ml; wd_mu_ml = wv_width_um_ml
     wv_sig_ml = np.nan;  wd_sig_ml = np.nan
-    if 'samples' in locals() and samples is not None and samples.size and posterior_keep:
+    if samples is not None and samples.size and posterior_keep:
         ns = min(samples.shape[0], int(posterior_keep))
         xs = np.empty(ns); ys = np.empty(ns)
         for k in range(ns):
@@ -1844,18 +1860,7 @@ def analyze_file(
         dprint(f"UltraNest ML point: flux={best[0]:.6g} MJy/sr, dx={best[1]:.3f} px, dy={best[2]:.3f} px")
 
     # posterior uncertainties
-    # try multiple possible locations for samples and weights in ultranest results
-    post = result.get('posterior', {}) if isinstance(result, dict) else {}
-    samples = post.get('samples') if isinstance(post, dict) else np.nan
-    weights = post.get('weights') if isinstance(post, dict) else np.nan
-    if samples is None:
-        samples = result.get('samples')
-        weights = result.get('weights')
-
-    if samples is not None:
-        samples = np.array(samples)  # shape (N, 3) in order [flux, dx, dy]
-        if weights is None:
-            weights = np.ones(samples.shape[0])
+    if samples is not None and samples.size:
         # compute median and 16-84% ranges
         med = np.array([weighted_quantile(samples[:,i], 0.5, weights) for i in range(samples.shape[1])])
         p16 = np.array([weighted_quantile(samples[:,i], 0.16, weights) for i in range(samples.shape[1])])
@@ -2072,8 +2077,7 @@ def analyze_file(
 
     if save_results:
         out_path = Path(results_path) if results_path else Path(f"{fits_path}.results.json")
-        with open(out_path, "w") as f:
-            _json.dump(result_dict, f, indent=2)
+        atomic_write_json(out_path, result_dict)
         if debug:
             print(f"[INFO] Results saved to {out_path}")
 

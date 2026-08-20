@@ -26,6 +26,19 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
 
+from .artifact_io import AtomicTextWriter, atomic_write_dataframe
+from .lv2_products import (
+    LV2_CONTRACT_FIELDS,
+    new_run_id,
+    prepare_lv2_row,
+    write_lv2_manifest,
+    write_row_jsonl,
+)
+from .provenance import (
+    SPHEREX_PIPELINE_VERSION,
+    spherex_fits_provenance,
+    spherex_l2_product_version,
+)
 from .spherex_binning import write_binned_spherex_spectrum_csv
 
 # --- helpers for safe naming ---
@@ -44,15 +57,8 @@ def _append_log(log_path, text: str):
 
 
 def _write_row_jsonl(handle, row: dict) -> str:
-    """Append one serialized result row and return the emitted JSON payload."""
-    payload = json.dumps(
-        row,
-        allow_nan=True,
-        default=lambda value: value.item() if hasattr(value, "item") else str(value),
-    )
-    handle.write(payload + "\n")
-    handle.flush()
-    return payload
+    """Compatibility wrapper for the shared strict JSONL serializer."""
+    return write_row_jsonl(handle, row)
 
 
 def _coerce_finite_float(value: object) -> float:
@@ -264,11 +270,13 @@ QUERY_EPOCH_DECIMAL_YEAR = 2025.5
 OUTDIR = (pathlib.Path.cwd() / "spiff_outputs").resolve()
 RESULTS_CSV = OUTDIR / "results.csv"
 RESULTS_JSONL = OUTDIR / "results.jsonl"
+LV2_MANIFEST = OUTDIR / "manifest.json"
 DOWNLOAD_MANIFEST_JSONL = OUTDIR / "download_manifest.jsonl"
 DOWNLOAD_MANIFEST_CSV = OUTDIR / "download_manifest.csv"
 BINNED_SPECTRUM_CSV = OUTDIR / "binned_spectrum.csv"
 # Exact CSV schema (order matters!)
 CSV_FIELDS = [
+    *LV2_CONTRACT_FIELDS,
     # PARAMETERS FOR THE BATCH FITS DOWNLOADER
     "target_name",
     "reference_ra_deg",
@@ -1781,8 +1789,10 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
 
     # results accumulators
     rows_for_csv = []
+    run_id = new_run_id()
+    run_status = "complete"
     skipped_count = 0  # number of candidates skipped due to --skip-obsidbps
-    jsonl = open(RESULTS_JSONL, "w")
+    jsonl = AtomicTextWriter(RESULTS_JSONL)
 
     # temp directory for downloads (deleted at end)
     with tempfile.TemporaryDirectory(prefix="spherex_dl_") as tmpdir:
@@ -1860,6 +1870,11 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
             bandpass = None
             expidn = None
             hdr_detector = None
+            source_provenance = {
+                "spherex_ssdc_pipeline_version": None,
+                "spherex_l2_product_version": None,
+                "spherex_psf_calibration_reference": None,
+            }
             # reference/adjusted coordinates defaults
             reference_ra_deg = float(ra)
             reference_dec_deg = float(dec)
@@ -1983,11 +1998,14 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                 expidn = None
                 hdr_detector = None
                 approxwv_um = np.nan  # default if we can’t derive it
+                source_hint = f"{fits_url} {fits_path or ''}"
+                source_provenance["spherex_l2_product_version"] = spherex_l2_product_version(source_hint)
 
                 try:
                     with fits.open(fits_path) as hdul:
                         hdr = (hdul[1].header if len(hdul) > 1 else hdul[0].header)
                         coll = _infer_obs_collection(coll, fits_url=fits_url, hdr=hdr)
+                        source_provenance = spherex_fits_provenance(hdul, source=source_hint)
 
                         # MJD for epoch projection
                         obs_mjd = hdr.get('MJD-AVG', hdr.get('MJD_EPOCH_AVG', hdr.get('MJD', None)))
@@ -2404,6 +2422,9 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                     "analyzer_stdout": analyzer_stdout_str,
                     "obs_collection": coll,
 
+                    # PIPELINE/SOURCE PROVENANCE
+                    **source_provenance,
+
                     # FITS-HEADER RELATED STUFF (populate from header/knowns even on failure)
                     "obsid": obsid,
                     "bandpass": bandpass,
@@ -2509,23 +2530,16 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                 }
 
                 # Only keep the exact schema in the exact order
+                row = prepare_lv2_row(row, run_id=run_id)
                 row = {k: row.get(k) for k in CSV_FIELDS}
                 rows_for_csv.append(row)
 
-                # Append to master CSV incrementally (header only on first write)
-                try:
-                    header_needed = not RESULTS_CSV.exists()
-                    pd.DataFrame([row])[CSV_FIELDS].to_csv(
-                        RESULTS_CSV, index=False, mode="a", header=header_needed
-                    )
-                    print(f"   -> appended to master CSV: {RESULTS_CSV.name}")
-                except Exception as e:
-                    print(f"   -> could not append to master CSV: {e}")
+                print(f"   -> buffered row for atomic master CSV: {RESULTS_CSV.name}")
 
                 # Per-image one-line CSV (written next to figs & stdout)
                 try:
                     per_csv = save_dir / "result.csv"
-                    pd.DataFrame([row])[CSV_FIELDS].to_csv(per_csv, index=False)
+                    atomic_write_dataframe(pd.DataFrame([row])[CSV_FIELDS], per_csv, index=False)
                     print(f"   -> wrote per-image CSV: {per_csv}")
                 except Exception as e:
                     print(f"   -> could not write per-image CSV: {e}")
@@ -2539,6 +2553,7 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
 
             except KeyboardInterrupt:
                 print("\n[batch] Interrupted by user, writing partial results …")
+                run_status = "partial"
                 break
             except Exception as e:
                 tb_text = traceback.format_exc()
@@ -2632,6 +2647,9 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                         "fits_analysis_comment": last_comment,
                         "analyzer_stdout": analyzer_stdout_str,
                         "obs_collection": coll,
+
+                        # PIPELINE/SOURCE PROVENANCE
+                        **source_provenance,
 
                         # FITS-HEADER RELATED STUFF (populate from header/knowns)
                         "obsid": obsid,
@@ -2738,23 +2756,16 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                     }
 
                     # Keep exact schema/order and append
+                    row = prepare_lv2_row(row, run_id=run_id)
                     row = {k: row.get(k) for k in CSV_FIELDS}
                     rows_for_csv.append(row)
 
-                    # Append to master CSV incrementally (header only on first write)
-                    try:
-                        header_needed = not RESULTS_CSV.exists()
-                        pd.DataFrame([row])[CSV_FIELDS].to_csv(
-                            RESULTS_CSV, index=False, mode="a", header=header_needed
-                        )
-                        print(f"   -> appended to master CSV: {RESULTS_CSV.name} (failure placeholder)")
-                    except Exception as e:
-                        print(f"   -> could not append to master CSV (failure placeholder): {e}")
+                    print(f"   -> buffered failure row for atomic master CSV: {RESULTS_CSV.name}")
 
                     # Per-image one-line CSV (written next to figs & stdout)
                     try:
                         per_csv = save_dir / "result.csv"
-                        pd.DataFrame([row])[CSV_FIELDS].to_csv(per_csv, index=False)
+                        atomic_write_dataframe(pd.DataFrame([row])[CSV_FIELDS], per_csv, index=False)
                         print(f"   -> wrote per-image CSV: {per_csv}")
                     except Exception as e:
                         print(f"   -> could not write per-image CSV (failure placeholder): {e}")
@@ -2779,17 +2790,19 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
     if rows_for_csv:
         df_out = pd.DataFrame(rows_for_csv)
         df_out = df_out.reindex(columns=CSV_FIELDS)
-        df_out.to_csv(RESULTS_CSV, index=False)
+        atomic_write_dataframe(df_out, RESULTS_CSV, index=False)
         print(f"[batch] Wrote {len(df_out)} rows to {RESULTS_CSV}")
         print(f"[batch] Wrote JSONL with covariances to {RESULTS_JSONL}")
+        binned_product = None
         if bool(globals().get("WRITE_BINNED_SPECTRUM", True)):
             try:
                 binned_out = write_binned_spherex_spectrum_csv(
                     df_out,
                     globals().get("BINNED_SPECTRUM_CSV", OUTDIR / "binned_spectrum.csv"),
                 )
+                binned_product = pathlib.Path(binned_out)
                 print(f"[batch] Wrote binned SPHEREx spectrum to {binned_out}")
-            except Exception as exc:
+            except ValueError as exc:
                 print(f"[batch] warning: could not write binned SPHEREx spectrum: {exc}")
         #import pdb; pdb.set_trace()
         if skipped_count > 0:
@@ -2798,6 +2811,8 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
     else:
         print("[batch] No rows to write.")
         final_count = 0
+        df_out = pd.DataFrame(columns=CSV_FIELDS)
+        binned_product = None
         if download_only:
             print(f"[batch] Download-only mode saved {int(download_only_count)} FITS file(s).")
 
@@ -2825,6 +2840,19 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
             print(f"[LV2_ALL_SKIPPED] {skipped_count}")
         elif skipped_count > 0:
             print(f"[batch] Skipped {skipped_count} candidate(s) already processed; remaining produced no rows.")
+    write_lv2_manifest(
+        globals().get("LV2_MANIFEST", OUTDIR / "manifest.json"),
+        status=run_status,
+        run_id=run_id,
+        frame=df_out,
+        products={
+            "results_csv": (RESULTS_CSV, len(df_out)) if len(df_out) else None,
+            "results_jsonl": (RESULTS_JSONL, len(df_out)),
+            "binned_spectrum_csv": (
+                (binned_product, None) if binned_product is not None else None
+            ),
+        },
+    )
     if download_only:
         print(f"[LV2_DOWNLOADED_COUNT] {int(download_only_count)}")
     return final_count
@@ -3019,6 +3047,7 @@ def cli_main(argv=None) -> int:
     globals()["OUTDIR"] = (pathlib.Path(args.outdir) / base_dirname).resolve()
     globals()["RESULTS_CSV"] = OUTDIR / "results.csv"
     globals()["RESULTS_JSONL"] = OUTDIR / "results.jsonl"
+    globals()["LV2_MANIFEST"] = OUTDIR / "manifest.json"
     globals()["DOWNLOAD_MANIFEST_JSONL"] = OUTDIR / "download_manifest.jsonl"
     globals()["DOWNLOAD_MANIFEST_CSV"] = OUTDIR / "download_manifest.csv"
     globals()["BINNED_SPECTRUM_CSV"] = (

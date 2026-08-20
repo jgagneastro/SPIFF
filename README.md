@@ -99,6 +99,7 @@ Inside it you will typically see:
 - `results.csv`
 - `binned_spectrum.csv`
 - `results.jsonl`
+- `manifest.json`
 - `download_manifest.csv`
 - `fits/`
 - `figs/`
@@ -300,6 +301,12 @@ spiff-fit \
 - aperture metrics
 - SciPy PSF-fit metrics
 - UltraNest PSF-fit metrics when available
+- shared schema, run, pipeline, SSDC L2-product, and PSF-calibration provenance
+
+`results.csv`, `results.jsonl`, and `binned_spectrum.csv` are published with
+same-directory atomic replacement. `manifest.json` is written last and records the
+schema version, completion status, row counts, byte sizes, and SHA-256 hashes. A
+consumer should treat only a manifest with `status="complete"` as a complete run.
 
 `binned_spectrum.csv` is the default reduced-spectrum product. It uses the same nearest-SPHEREx-bin weighted mean and weighted standard-error method as the SQL workflow, then converts the bin-averaged `uJy` fluxes to `F_lambda`.
 
@@ -309,9 +316,10 @@ For autotype, the most important columns are:
 - `psf_un_flux_uJy`
 - `psf_un_flux_uJy_err`
 
-If you ran with `--scipy-only`, SPIFF uses the corresponding populated
-`psf_scipy_*` wavelength, flux, uncertainty, and S/N columns when it creates
-`binned_spectrum.csv`. UltraNest results remain preferred when they are populated.
+SPIFF selects fit results row by row: a valid UltraNest row is preferred, otherwise
+the valid SciPy row is retained. `fit_methods_used` records the methods contributing
+to each bin. Rows with `ignored=1` are excluded by default for every accepted raw
+CSV schema.
 
 ## Bundled Local Assets
 

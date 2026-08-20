@@ -28,7 +28,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy.interpolate import UnivariateSpline
 
-from .spherex_binning import _resolve_input_columns, build_binned_spherex_spectrum, load_spherex_bins
+from .spectrum_contract import normalize_spiff_result_rows
+from .spherex_binning import build_binned_spherex_spectrum, load_spherex_bins
 
 
 SPEED_OF_LIGHT = 299792458.0
@@ -80,15 +81,16 @@ def _read_csv_spectrum(path: str) -> pd.DataFrame:
         {"wavelength_um", "flux_ujy", "flux_err_ujy"},
     )
     if any(schema.issubset(cols) for schema in raw_schemas):
-        wavelength_col, flux_col, flux_err_col, snr_col, n_pix_col = _resolve_input_columns(df)
-        wv_um = pd.to_numeric(df[wavelength_col], errors="coerce").to_numpy(dtype=float)
-        flux_ujy = pd.to_numeric(df[flux_col], errors="coerce").to_numpy(dtype=float)
-        flux_ujy_err = pd.to_numeric(df[flux_err_col], errors="coerce").to_numpy(dtype=float)
+        normalized = normalize_spiff_result_rows(df)
+        wv_um = normalized["wavelength_um"].to_numpy(dtype=float)
+        flux_ujy = normalized["flux_ujy"].to_numpy(dtype=float)
+        flux_ujy_err = normalized["flux_err_ujy"].to_numpy(dtype=float)
         out = _to_comparison_df_from_spiff_units(wv_um, flux_ujy, flux_ujy_err)
-        if snr_col is not None:
-            out["psf_un_snr"] = pd.to_numeric(df[snr_col], errors="coerce").to_numpy(dtype=float)
-        if n_pix_col is not None:
-            out["n_pix_used_in_fit"] = pd.to_numeric(df[n_pix_col], errors="coerce").to_numpy(dtype=float)
+        out["psf_un_snr"] = normalized["snr"].to_numpy(dtype=float)
+        out["ignored"] = normalized["ignored"].to_numpy(dtype=int)
+        out["fit_method_used"] = normalized["fit_method_used"].astype("string").to_numpy()
+        if "n_pix_used_in_fit" in normalized.columns:
+            out["n_pix_used_in_fit"] = normalized["n_pix_used_in_fit"].to_numpy(dtype=float)
         return out
     elif {"wavelength_angstrom", "flux_flambda", "flux_flambda_unc"}.issubset(cols):
         out = df.copy()

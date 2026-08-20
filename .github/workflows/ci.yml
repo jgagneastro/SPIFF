@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m compileall -q src tests
+      - run: pytest -q
+      - run: python scripts/check_complexity_budget.py
+      - run: python scripts/check_secret_baseline.py
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip build
+      - run: python -m build
+      - name: Inspect wheel contents
+        run: |
+          python - <<'PY'
+          import glob
+          import zipfile
+
+          wheel = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+          required_suffixes = {
+              "spiff/data/spherex_bins.csv",
+              "spiff/data/spiff-output-v1.schema.json",
+          }
+          missing = sorted(required_suffixes - names)
+          if missing:
+              raise SystemExit(f"wheel is missing package data: {missing}")
+          PY
+      - run: python -m pip install dist/*.whl
+      - name: Smoke test installed commands outside the source tree
+        run: |
+          cd "$RUNNER_TEMP"
+          spiff-fit --help
+          spiff-lv2 --help
+          spiff-compile-results --help
+          spiff-autotype --help

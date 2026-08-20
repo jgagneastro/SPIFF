@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spiff"
-version = "0.1.1"
+version = "0.2.0"
 description = "SPHEREx level-2 fitting and local autotyping toolkit."
 readme = "README.md"
 license = {text = "MIT"}
@@ -45,4 +45,4 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-spiff = ["data/*.csv", "data/*.joblib"]
+spiff = ["data/*.csv", "data/*.joblib", "data/*.json"]

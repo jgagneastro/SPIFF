@@ -56,7 +56,7 @@ def nearest_bin_indices(bin_centers_um: np.ndarray, wavelengths_um: np.ndarray) 
 def _to_flambda_from_ujy(wavelength_um: np.ndarray, flux_ujy: np.ndarray) -> np.ndarray:
     wavelength_m = wavelength_um * 1e-6
     flux_jy = flux_ujy * 1e-6
-    return flux_jy * 1e-32 * SPEED_OF_LIGHT / np.square(wavelength_m) * 1e-10
+    return flux_jy * 1e-26 * SPEED_OF_LIGHT / np.square(wavelength_m) * 1e-10
 
 
 def _resolve_input_columns(frame: pd.DataFrame) -> tuple[str, str, str, str | None, str | None]:
@@ -70,7 +70,7 @@ def build_binned_spherex_spectrum(
     frame: pd.DataFrame,
     *,
     min_snr: float = 0.1,
-    min_n_pix_used_in_fit: int = 3,
+    min_n_pix_used_in_fit: int = 0,
     include_ignored: bool = False,
 ) -> pd.DataFrame:
     """Bin normalized rows with nearest-bin inverse-variance weighting."""

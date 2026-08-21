@@ -1,13 +1,40 @@
 import numpy as np
 import pandas as pd
 
-from spiff.spherex_binning import build_binned_spherex_spectrum
+from spiff.spherex_binning import build_binned_spherex_spectrum, load_spherex_bins
 
 
 def _to_flambda_from_ujy(wavelength_um: float, flux_ujy: float) -> float:
     wavelength_m = wavelength_um * 1e-6
     flux_jy = flux_ujy * 1e-6
-    return flux_jy * 1e-32 * 299792458.0 / (wavelength_m * wavelength_m) * 1e-10
+    return flux_jy * 1e-26 * 299792458.0 / (wavelength_m * wavelength_m) * 1e-10
+
+
+def test_packaged_channel_grid_keeps_production_precision() -> None:
+    bins = load_spherex_bins()
+
+    assert len(bins) == 102
+    assert np.isclose(bins.iloc[1]["wavelength_um"], 0.7658823562509873, rtol=0, atol=1e-15)
+    assert np.isclose(bins.iloc[1]["wavelength_wid_um"], 0.021882356250987334, rtol=0, atol=1e-15)
+
+
+def test_microjansky_conversion_is_applied_once() -> None:
+    raw = pd.DataFrame(
+        {
+            "wavelength_um": [1.0],
+            "flux_ujy": [1.0],
+            "flux_err_ujy": [0.1],
+            "snr": [10.0],
+        }
+    )
+
+    binned = build_binned_spherex_spectrum(raw)
+    wavelength_um = float(binned.iloc[0]["bin_center_um"])
+
+    assert np.isclose(
+        binned.iloc[0]["flux_flambda"],
+        _to_flambda_from_ujy(wavelength_um, 1.0),
+    )
 
 
 def test_build_binned_spherex_spectrum_matches_sql_like_weighting() -> None:
@@ -21,7 +48,7 @@ def test_build_binned_spherex_spectrum_matches_sql_like_weighting() -> None:
         }
     )
 
-    binned = build_binned_spherex_spectrum(raw)
+    binned = build_binned_spherex_spectrum(raw, min_n_pix_used_in_fit=3)
 
     assert list(np.round(binned["bin_center_um"], 3)) == [0.744, 0.766]
 
@@ -83,6 +110,23 @@ def test_build_binned_spherex_spectrum_prefers_populated_ultranest_results() -> 
     binned = build_binned_spherex_spectrum(raw)
 
     assert np.isclose(binned.iloc[0]["flux_ujy_weighted_mean"], 20.0)
+
+
+def test_build_binned_spectrum_keeps_valid_ultranest_row_with_zero_scipy_pixels() -> None:
+    raw = pd.DataFrame(
+        {
+            "psf_un_wv_um": [0.743],
+            "psf_un_flux_uJy": [20.0],
+            "psf_un_flux_uJy_err": [2.0],
+            "psf_un_snr": [10.0],
+            "n_pix_used_in_fit": [0],
+        }
+    )
+
+    binned = build_binned_spherex_spectrum(raw)
+
+    assert len(binned) == 1
+    assert binned.iloc[0]["fit_methods_used"] == "ultranest"
 
 
 def test_build_binned_spectrum_coalesces_mixed_results_row_wise() -> None:

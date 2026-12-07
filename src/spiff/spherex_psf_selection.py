@@ -29,6 +29,7 @@ class SpherexPsfSelection:
     nrows: int | None
     coordinate_transform: str
     selection_method: str
+    pixel_convolved: bool = False
 
 
 def _finite_float(value: Any) -> float | None:
@@ -89,6 +90,40 @@ def _axis_centers(header: Mapping[str, Any], axis: str) -> np.ndarray:
         if not centers or not np.isclose(value, centers[-1], rtol=0.0, atol=1.0e-6):
             centers.append(value)
     return np.asarray(centers, dtype=float)
+
+
+def select_spherex_epsf(table, header, xpix, ypix, *, image_header=None):
+    """Select a DR1/QR3 ePSF by its actual detector-zone center.
+
+    IRSA's ePSF tutorial specifies zero-based XCENTER/YCENTER and an
+    already pixel-convolved model. The binary-table row order is immaterial.
+    https://caltech-ipac.github.io/irsa-tutorials/spherex-psf/
+    """
+    names = set(table.dtype.names or ())
+    if not {"XCENTER", "YCENTER", "BINX", "BINY", "EPSF"} <= names or not len(table):
+        raise ValueError("Incomplete or empty SPHEREx EPSF table")
+    ox, oy = int(header["OVSMPX"]), int(header["OVSMPY"])
+    if ox <= 0 or ox != oy:
+        raise ValueError("EPSF requires positive, equal x/y oversampling")
+    x, y, transform = detector_pixel_coordinates(xpix, ypix, image_header)
+    cx = np.asarray(table["XCENTER"], dtype=float)
+    cy = np.asarray(table["YCENTER"], dtype=float)
+    distance = (cx - x)**2 + (cy - y)**2
+    if not np.isfinite(distance).any():
+        raise ValueError("EPSF table has no finite detector-zone centers")
+    index = int(np.nanargmin(np.where(np.isfinite(distance), distance, np.nan)))
+    image = np.array(table["EPSF"][index], dtype=float, copy=True)
+    if image.ndim != 2 or min(image.shape) < 4 or not np.isfinite(image).all():
+        raise ValueError("Selected EPSF must be a finite two-dimensional image")
+    return SpherexPsfSelection(
+        image=image, plane_index=index, oversamp=ox,
+        detector_x_px=x, detector_y_px=y,
+        zone_x_index=int(table["BINX"][index]), zone_y_index=int(table["BINY"][index]),
+        zone_x_center_px=float(cx[index]), zone_y_center_px=float(cy[index]),
+        ncols=len(np.unique(table["BINX"])), nrows=len(np.unique(table["BINY"])),
+        coordinate_transform=transform, selection_method="epsf-table-nearest-center",
+        pixel_convolved=True,
+    )
 
 
 def select_spherex_psf(
@@ -169,3 +204,23 @@ def select_spherex_psf(
         coordinate_transform=transform,
         selection_method="x-fast-cartesian-grid",
     )
+
+
+def render_spherex_epsf(image, oversamp, shape, x_center_px, y_center_px, *, normalize=True):
+    """Sample a pixel-convolved ePSF at native pixel centers, as ImagePSF does."""
+    from scipy.interpolate import RectBivariateSpline
+
+    data = np.asarray(image, dtype=float)
+    if data.ndim != 2 or min(data.shape) < 4 or not np.isfinite(data).all() or oversamp <= 0:
+        raise ValueError("Invalid ePSF image or oversampling")
+    ny, nx = data.shape
+    yy, xx = np.indices(shape, dtype=float)
+    x = (xx - float(x_center_px)) * oversamp + (nx - 1) / 2
+    y = (yy - float(y_center_px)) * oversamp + (ny - 1) / 2
+    spline = RectBivariateSpline(np.arange(nx), np.arange(ny), data.T, kx=3, ky=3, s=0)
+    stamp = spline.ev(x, y)
+    stamp[(x < 0) | (x > nx - 1) | (y < 0) | (y > ny - 1)] = 0
+    total = float(stamp.sum())
+    if not np.isfinite(stamp).all() or not np.isfinite(total) or total <= 0:
+        raise ValueError("Invalid native-grid ePSF normalization")
+    return stamp / total if normalize else stamp

@@ -84,15 +84,22 @@ That creates an output directory like:
 ./runs/M31_demo_RA10.684708_DEC41.268750/
 ```
 
-By default, `spiff-lv2` uses anonymous S3 byte-range reads and saves a
+By default, `spiff-lv2` searches the wide and deep spectral-image collections
+from SPHEREx DR1 and QR3. Use `--collections spherex_dr1,spherex_qr3` for wide
+survey observations only, or pass a single collection to select one release.
+IRSA retired QR2 discovery. Existing QR2 FITS files can still be fit locally
+with `spiff-fit`. See the [IRSA SPHEREx data access guide](https://irsa.ipac.caltech.edu/spherex-archive-documentation/spherex-data-access/).
+
+`spiff-lv2` uses anonymous S3 byte-range reads and saves a
 20×20-pixel cutout around the epoch-adjusted target position. Use
 `--no-s3-cutout` only when a full Level 2 FITS file is explicitly required.
 
-SPIFF 0.1.1 and later reconstruct the independent detector-X and detector-Y
-axes of the position-dependent PSF grid. This supports both the historical
-and corrected IRSA PSF-header ordering. For local cutouts, SPIFF also restores
-the detector origin from `SPXORX0`/`SPXORY0` (or the IRSA alternate WCS) before
-choosing a PSF plane.
+DR1 and QR3 FITS files contain a table of effective point-spread functions
+(ePSFs). SPIFF selects the calibration zone in detector coordinates and samples
+the ePSF at the native pixel centers. For older PSF cubes, SPIFF reconstructs
+the detector X and Y grids to support both historical and corrected IRSA
+PSF-header ordering. For cutouts, SPIFF recovers the detector origin from
+`SPXORX0`/`SPXORY0` or the IRSA alternate WCS.
 
 Inside it you will typically see:
 

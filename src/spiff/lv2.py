@@ -28,9 +28,23 @@ from astropy.wcs import WCS
 
 from .spherex_binning import write_binned_spherex_spectrum_csv
 
+DEFAULT_COLLECTIONS = (
+    "spherex_dr1",
+    "spherex_dr1_deep",
+    "spherex_qr3",
+    "spherex_qr3_deep",
+)
+
 # --- helpers for safe naming ---
 
 import re as _re
+
+_COLLECTION = _re.compile(
+    r"(?:^|[/=])(?:spherex_)?(dr1|qr3|qr2)(_deep)?(?=$|[?/#\s])",
+    _re.IGNORECASE,
+)
+_OBSID = r"(?:19|20)\d{2}W\d{2}_\d+[A-Z]_\d+_\d+"
+
 
 def _append_log(log_path, text: str):
     """Append a line of text to a log file, best-effort."""
@@ -67,52 +81,34 @@ def _coerce_finite_float(value: object) -> float:
     return result if math.isfinite(result) else np.nan
 
 
-def _infer_obs_collection(obs_collection: object, fits_url: object = None, hdr: object = None) -> str:
-    """
-    Infer SPHEREx collection name with preference order:
-      1) explicit FITS header keywords
-      2) FITS URL path markers
-      3) provided obs_collection value
-    """
-    # 1) Header-based collection if present
-    try:
-        if hdr is not None:
-            for k in ("OBS_COLLECTION", "OBS-COLL", "COLLECTION", "OBSCOL"):
-                v = hdr.get(k, None)
-                if v is not None and str(v).strip():
-                    sv = str(v).strip().lower()
-                    if "qr2_deep" in sv or "spherex_qr2_deep" in sv:
-                        return "spherex_qr2_deep"
-                    if "qr2" in sv or "spherex_qr2" in sv:
-                        return "spherex_qr2"
-                    return str(v).strip()
-    except Exception:
-        pass
+def _infer_obs_collection(
+    obs_collection: object, fits_url: object = None, hdr: object = None, *, publisher_did: object = None
+) -> str:
+    """Prefer the archive collection, since FITS paths share wide and deep prefixes."""
+    candidates = [obs_collection, publisher_did, fits_url]
+    if hdr is not None:
+        candidates.extend(hdr.get(key) for key in ("OBS_COLLECTION", "OBS-COLL", "COLLECTION", "OBSCOL"))
+    for value in candidates:
+        match = _COLLECTION.search(str(value).strip())
+        if match:
+            return f"spherex_{match[1].lower()}{(match[2] or '').lower()}"
+    return str(obs_collection).strip() if pd.notna(obs_collection) else ""
 
-    # 2) URL-based collection inference
-    try:
-        u = str(fits_url or "").strip().lower()
-        if u:
-            if "/qr2_deep/" in u or "spherex_qr2_deep" in u:
-                return "spherex_qr2_deep"
-            if "/qr2/" in u or "spherex_qr2" in u:
-                return "spherex_qr2"
-    except Exception:
-        pass
 
-    # 3) Fallback to provided collection
-    try:
-        s = str(obs_collection or "").strip()
-        if s:
-            sv = s.lower()
-            if "qr2_deep" in sv:
-                return "spherex_qr2_deep"
-            if "qr2" in sv:
-                return "spherex_qr2"
-            return s
-    except Exception:
-        pass
-    return ""
+def _filter_tap_collections(df: pd.DataFrame, collections) -> pd.DataFrame:
+    """Recover collection names from publisher IDs when TAP supplies generic metadata."""
+    allowed = {_infer_obs_collection(value) for value in collections}
+    effective = pd.Series(
+        [
+            _infer_obs_collection(row.obs_collection, row.access_url, publisher_did=row.obs_publisher_did)
+            for row in df.itertuples()
+        ],
+        index=df.index,
+    )
+    filtered = df.assign(obs_collection=effective).loc[effective.isin(allowed)]
+    print(f"[batch] Filtered to collections {collections}: {len(filtered)}/{len(df)} rows remain.")
+    return filtered
+
 
 def _extract_obsid_bandpass_from_text(text: object) -> tuple[str | None, str | None]:
     """Best-effort parse of SPHEREx OBSID and D# bandpass from URL/DID/text."""
@@ -122,16 +118,16 @@ def _extract_obsid_bandpass_from_text(text: object) -> tuple[str | None, str | N
     # FITS filename/path form:
     # level2_2025W37_1A_0174_3D3_spx_l2b-...
     # Note: there is no underscore between the final obsid digit and D#.
-    m = _re.search(r'level2_((?:19|20)\d{2}W\d{2}_[12][AB]_\d{4}_\d)(D\d{1,2})_spx', s, flags=_re.IGNORECASE)
+    m = _re.search(rf'level2_({_OBSID})(D[1-6])_spx', s, flags=_re.IGNORECASE)
     if m:
         return m.group(1).upper(), m.group(2).upper()
     # DID-like form:
     # ...?2026W03_2A_0105_4/D1
-    m = _re.search(r'((?:19|20)\d{2}W\d{2}_[12][AB]_\d{4}_\d)\s*[/_]\s*(D\d{1,2})', s, flags=_re.IGNORECASE)
+    m = _re.search(rf'({_OBSID})\s*[/_]\s*(D[1-6])(?!\d)', s, flags=_re.IGNORECASE)
     if m:
         return m.group(1).upper(), m.group(2).upper()
     # Bandpass-only fallback
-    m = _re.search(r'(?:[/_\s]|^)(D\d{1,2})(?:[/_\s]|$)', s, flags=_re.IGNORECASE)
+    m = _re.search(r'(?:[/_\s-]|^)(D[1-6])(?:[/_\s-]|$)', s, flags=_re.IGNORECASE)
     bp = m.group(1).upper() if m else None
     return None, bp
 
@@ -153,8 +149,8 @@ def _derive_obsidbp_from_row(row: pd.Series | dict) -> str:
             break
     if not obsid:
         raw = str(row.get("obs_id", "") or "").strip()
-        m = _re.search(r'((?:19|20)\d{2}W\d{2}_[12][AB]_\d{4}_\d)', raw, flags=_re.IGNORECASE)
-        obsid = (m.group(1) if m else raw).upper() if raw else ""
+        m = _re.search(_OBSID, raw, flags=_re.IGNORECASE)
+        obsid = (m.group() if m else raw).upper()
     if not bandpass:
         bandpass = "UNKNOWNBP"
     return f"{obsid}{bandpass}".upper()
@@ -253,8 +249,7 @@ def project_to_epoch(ref_ra_deg: float,
 DEFAULT_RA  = 124.3726489270054
 DEFAULT_DEC = -61.91325512786739
 SEARCH_RADIUS_ARCMIN = 1.0     # radius for ObsCore search
-#CATALOGS = ("spherex_qr", "spherex_qr_deep")
-CATALOGS = ("spherex_qr2", "spherex_qr2_deep")
+CATALOGS = DEFAULT_COLLECTIONS
 FIT_RADIUS_PX = 4.0
 ULTRANEST_QUIET = True
 USE_ULTRANEST = True  # set False to skip UltraNest and use SciPy-only in analyzer
@@ -672,7 +667,8 @@ def _write_fits_cutout(
         hdu = hdul[idx]
         hdr = hdu.header
         is_detector_plane = (
-            int(hdr.get("NAXIS", 0) or 0) == 2
+            isinstance(hdu, (fits.ImageHDU, fits.CompImageHDU))
+            and int(hdr.get("NAXIS", 0) or 0) == 2
             and int(hdr.get("NAXIS1", 0) or 0) == nx
             and int(hdr.get("NAXIS2", 0) or 0) == ny
         )
@@ -999,7 +995,7 @@ def _irsa_query_sia_csv_with_retries(params: list[tuple[str, str]], max_retries:
             raise
     raise last_exc
 
-def query_obscore_sia2(ra, dec, radius_arcmin=1.0, collections=("spherex_qr2", "spherex_qr2_deep")):
+def query_obscore_sia2(ra, dec, radius_arcmin=1.0, collections=DEFAULT_COLLECTIONS):
     """
     Query SPHEREx discovery via IRSA SIA2 in one step.
     Returns DataFrame with the same downstream columns used by query_obscore().
@@ -1538,10 +1534,7 @@ def run_analyzer_via_cli(fits_path, ra, dec, fit_radius_px, quiet, save_dir, std
 
     return {"result": parsed, "raw_text": full_out, "rc": rc, "ok": ok, "error": err, "results_path": str(results_path)}
 
-#TODO: Verify but I think I need to remove the COLLECTIONS keyword altogether and just
-# accept everything the IRSA TAP endpoint sends me without filtration
-# (I think it contains the _deep images too but verify)
-def query_obscore(ra, dec, radius_arcmin=1.0, collections=("spherex_qr","spherex_qr_deep")):
+def query_obscore(ra, dec, radius_arcmin=1.0, collections=DEFAULT_COLLECTIONS):
     """
     Use IRSA TAP to query SPHEREx ObsCore entries near (ra,dec).
 
@@ -1550,8 +1543,6 @@ def query_obscore(ra, dec, radius_arcmin=1.0, collections=("spherex_qr","spherex
         via pyvo.dal.adhoc.DatalinkResults before downloading.
       * Some IRSA deployments return non-gzipped error pages that can confuse the
         default reader. We catch and re-raise with a clearer message.
-      * obs_collection values appear as 'spherex_qr...' and 'spherex_qr_deep...'
-        (case-insensitive). We therefore use LOWER(obs_collection) LIKE patterns.
       * IRSA TAP prefers the `1=INTERSECTS(...)` form for spatial predicates; some servers
         may reject the `INTERSECTS(...)=1` form in certain combinations.
     """
@@ -1591,7 +1582,8 @@ def query_obscore(ra, dec, radius_arcmin=1.0, collections=("spherex_qr","spherex
                 ]
                 t = t[final_cols]
                 print(f"[batch] ADQL '{tag}' succeeded with {len(t)} rows.")
-                return t.to_pandas()
+                frame = t.to_pandas()
+                return _filter_tap_collections(frame, collections) if collections else frame
             else:
                 print(f"[batch] ADQL '{tag}' returned 0 rows.")
         except Exception as e:
@@ -1665,7 +1657,6 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
     print(f"[batch] Querying SPHEREx near projected coords RA={ra_qry:.8f}, Dec={dec_qry:.8f} (r={SEARCH_RADIUS_ARCMIN:.1f}' ) ...")
     print(f"[batch] Collections filter: {CATALOGS}")
     use_sia2 = bool(globals().get("USE_SIA2", True))
-    used_sia2_discovery = False
     download_only = bool(globals().get("DOWNLOAD_ONLY", False))
     consume_downloaded = bool(globals().get("CONSUME_DOWNLOADED", False))
     download_only_count = 0
@@ -1679,7 +1670,6 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                 try:
                     df = query_obscore_sia2(ra_qry, dec_qry, SEARCH_RADIUS_ARCMIN, CATALOGS)
                     print(f"[batch] SIA2 returned {len(df)} rows.")
-                    used_sia2_discovery = True
                 except Exception as e_sia:
                     print(f"[batch] SIA2 discovery failed: {e_sia!r}")
                     print("[batch] Falling back to TAP/ObsCore discovery.")
@@ -1705,56 +1695,6 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
 
             print("[batch] No ObsCore rows or query failed (possibly outside SPHEREx footprint). Returning without processing.")
             return 0
-
-    # Post-filter by collections if the query had to drop the collection filter
-    if CATALOGS and (not used_sia2_discovery) and (not consume_downloaded):
-        allowed = tuple(str(c).strip().lower() for c in CATALOGS if str(c).strip())
-        before = len(df)
-        # Be robust to SIA-style collection identifiers. In some SIA responses, obs_collection
-        # may be generic (e.g., "exposure"), so infer collection from DID/URL when needed.
-        coll_raw = df["obs_collection"].astype(str).fillna("")
-        did_raw = df["obs_publisher_did"].astype(str).fillna("") if "obs_publisher_did" in df.columns else pd.Series([""] * len(df))
-        acc_raw = df["access_url"].astype(str).fillna("") if "access_url" in df.columns else pd.Series([""] * len(df))
-
-        coll_norm = (
-            coll_raw.str.lower().str.strip()
-            .str.replace(r"^ivo://irsa\.ipac/", "", regex=True)
-            .str.replace(r"^ivo://", "", regex=True)
-        )
-        did_norm = did_raw.str.lower().str.strip()
-        acc_norm = acc_raw.str.lower().str.strip()
-
-        inferred = pd.Series([""] * len(df), index=df.index, dtype=object)
-        inferred = inferred.mask(did_norm.str.contains("spherex_qr2_deep", na=False), "spherex_qr2_deep")
-        inferred = inferred.mask(did_norm.str.contains("spherex_qr2", na=False) & inferred.eq(""), "spherex_qr2")
-        inferred = inferred.mask(acc_norm.str.contains("/qr2/level2/", na=False) & inferred.eq(""), "spherex_qr2")
-        inferred = inferred.mask(acc_norm.str.contains("/qr2_deep/level2/", na=False) & inferred.eq(""), "spherex_qr2_deep")
-
-        # Prefer explicit collection if it looks specific; otherwise use inferred value.
-        coll_effective = coll_norm.copy()
-        generic_mask = coll_effective.isin(["", "nan", "none", "exposure"])
-        coll_effective = coll_effective.mask(generic_mask, inferred)
-
-        mask_coll = pd.Series(False, index=df.index)
-        for c in allowed:
-            if not c:
-                continue
-            # Accept exact, prefix, or tokenized containment (/ ? _ delimiters in provider strings)
-            mask_coll = mask_coll | coll_effective.eq(c) | coll_effective.str.startswith(c) | coll_effective.str.contains(
-                rf"(?:^|[/?_]){_re.escape(c)}(?:$|[/?_])", regex=True
-            )
-        df = df[mask_coll].copy()
-        print(f"[batch] Filtered to collections {CATALOGS}: {len(df)}/{before} rows remain.")
-        if before > 0 and len(df) == 0:
-            try:
-                uniq = sorted(pd.Series(coll_raw).dropna().astype(str).unique().tolist())
-                print(f"[batch] SIA/TAP obs_collection unique values (sample up to 12): {uniq[:12]}")
-                uniq_did = sorted(pd.Series(did_raw).dropna().astype(str).unique().tolist())
-                print(f"[batch] SIA/TAP obs_publisher_did unique values (sample up to 6): {uniq_did[:6]}")
-            except Exception:
-                pass
-    elif CATALOGS and used_sia2_discovery:
-        print(f"[batch] Collection post-filter skipped (SIA2 query already constrained by COLLECTION={CATALOGS}).")
 
     # Enforce minimum datapoints if requested
     min_datapoints = globals().get("MIN_DATAPOINTS")
@@ -1942,7 +1882,7 @@ def main(ra=DEFAULT_RA, dec=DEFAULT_DEC):
                         continue
                     # download the FITS (with retries on transient proxy/network errors)
                     print(f"   -> downloading FITS: {fits_url}")
-                    coll = _infer_obs_collection(coll, fits_url=fits_url, hdr=None)
+                    coll = _infer_obs_collection(coll, fits_url, publisher_did=did)
                     try:
                         globals()["S3_CUTOUT_CENTER_RA_DEG"] = float(reference_ra_deg)
                         globals()["S3_CUTOUT_CENTER_DEC_DEG"] = float(reference_dec_deg)
@@ -2862,8 +2802,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Skip discovery/download and analyze predownloaded local FITS from OUTDIR/fits or download_manifest.csv.",
     )
-    p.add_argument("--collections", type=str, default=",".join(CATALOGS),
-                   help="Comma-separated list of obs_collection prefixes (e.g., 'spherex_qr,spherex_qr_deep').")
+    p.add_argument("--collections", type=str, default=",".join(DEFAULT_COLLECTIONS),
+                   help="Comma-separated IRSA collection names (default: DR1 and QR3, wide and deep).")
     p.add_argument(
         "--use-sia2",
         action=argparse.BooleanOptionalAction,
@@ -2873,8 +2813,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--include-qr2-deep",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Also include 'spherex_qr2_deep' in collections filtering (default: on).",
+        default=False,
+        help="Include the legacy QR2 deep collection when QR2 is explicitly selected.",
     )
     p.add_argument("--max-rows", type=int, default=None,
                    help="Max number of images to download/process (useful for quick tests).")
@@ -3030,8 +2970,8 @@ def cli_main(argv=None) -> int:
     globals()["FITS_DIR"] = OUTDIR / "fits"
     globals()["DOWNLOAD_ONLY"] = bool(args.download_only)
     globals()["CONSUME_DOWNLOADED"] = bool(args.consume_downloaded)
-    _cats = [s.strip() for s in args.collections.split(",") if s.strip()]
-    if args.include_qr2_deep and ("spherex_qr2_deep" not in _cats):
+    _cats = [s.strip().lower() for s in args.collections.split(",") if s.strip()]
+    if args.include_qr2_deep and "spherex_qr2" in _cats and "spherex_qr2_deep" not in _cats:
         _cats.append("spherex_qr2_deep")
     globals()["CATALOGS"] = tuple(_cats)
     globals()["USE_SIA2"] = bool(args.use_sia2)

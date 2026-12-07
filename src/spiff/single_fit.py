@@ -21,7 +21,7 @@ import json as _json
 
 from typing import Optional, Any
 
-from .spherex_psf_selection import select_spherex_psf
+from .spherex_psf_selection import render_spherex_epsf, select_spherex_epsf, select_spherex_psf
 
 try:
     import ultranest
@@ -338,14 +338,21 @@ def analyze_file(
     img = hdul[1].data
     flags = hdul[2].data
     var = hdul[3].data
-    psf_cube = hdul[5].data  # expected shape: (npsf, ny, nx)
-    dprint("PSF cube shape:", psf_cube.shape)
+    psf_hdu = hdul["EPSF"] if "EPSF" in hdul else hdul[5]
+    psf_data = psf_hdu.data
+    is_epsf = isinstance(psf_hdu, fits.BinTableHDU)
+    dprint("PSF calibration shape:", psf_data.shape)
     hdr_img = hdul[1].header
-    hdr_psf = hdul[5].header
+    hdr_psf = psf_hdu.header
     wcs = WCS(hdr_img)
-    oversamp = int(hdr_psf.get('OVERSAMP', 10))
-    cdelt_arcsec = float(hdr_psf.get('CDELT1', 0.615))
-    px_arcsec = cdelt_arcsec * oversamp
+    if is_epsf:
+        oversamp = int(hdr_psf["OVSMPX"])
+        px_arcsec = 6.15
+        cdelt_arcsec = px_arcsec / oversamp
+    else:
+        oversamp = int(hdr_psf.get("OVERSAMP", 10))
+        cdelt_arcsec = float(hdr_psf.get("CDELT1", 0.615))
+        px_arcsec = cdelt_arcsec * oversamp
     omega_arcsec2 = float(hdr_img.get('HIERARCH OMEGA_MEDIAN', np.nan))
     # pixel solid angle (median) in steradians (arcsec^2 -> sr)
     arcsec2_to_sr = (pi / (180.0 * 3600.0))**2
@@ -355,9 +362,10 @@ def analyze_file(
         dprint(f"Image header OMEGA_MEDIAN={omega_arcsec2:.3f} arcsec^2 (=> {np.sqrt(omega_arcsec2):.3f} arcsec on a side)")
     dprint(f"Pixel solid angle (median) ~ {omega_sr:.3e} sr")
 
-    _test_idx = psf_cube.shape[0] // 2
-    _sum_pix = float(np.nansum(psf_cube[_test_idx]))
-    dprint(f"PSF pixel-sum check @ idx={_test_idx}: sum≈{_sum_pix:.6g} (expect ~1 on det grid)")
+    if not is_epsf:
+        _test_idx = psf_data.shape[0] // 2
+        _sum_pix = float(np.nansum(psf_data[_test_idx]))
+        dprint(f"PSF pixel-sum check @ idx={_test_idx}: sum≈{_sum_pix:.6g} (expect ~1 on det grid)")
     
     h_img, w_img = img.shape  # (rows, cols) = (y, x)
     det_origin_x = float(hdr_img.get('SPXORX0', 0.0))
@@ -1132,8 +1140,9 @@ def analyze_file(
     # Reconstruct the independent detector X/Y grid rather than trusting the
     # historical per-plane header pairing, and recover detector-global pixels
     # when this image is a local cutout.
-    psf_selection = select_spherex_psf(
-        psf_cube,
+    select_psf = select_spherex_epsf if is_epsf else select_spherex_psf
+    psf_selection = select_psf(
+        psf_data,
         hdr_psf,
         float(xpix),
         float(ypix),
@@ -1144,7 +1153,7 @@ def analyze_file(
     oversamp = psf_selection.oversamp
     # IMPORTANT: do not renormalize; IRSA PSFs are already photometrically correct
     if debug:
-        dprint(f"Selected PSF index: {idx_psf} / {psf_cube.shape[0]-1}")
+        dprint(f"Selected PSF index: {idx_psf} / {psf_data.shape[0]-1}")
         dprint(
             "PSF selection coordinates: "
             f"local=({xpix:.3f}, {ypix:.3f}), "
@@ -1178,6 +1187,10 @@ def analyze_file(
         broadening from interpolating on the coarse detector grid.
         """
         H, W = data.shape
+        if psf_selection.pixel_convolved:
+            return render_spherex_epsf(
+                psf_img, oversamp, (H, W), xcut + dx, ycut + dy, normalize=False
+            )
 
         # 1) Centered high-res crop whose size is divisible by oversamp
         cy_hr, cx_hr = psf_img.shape[0] // 2, psf_img.shape[1] // 2
@@ -1214,7 +1227,7 @@ def analyze_file(
         return det
 
     # Quick preview of PSF mapping for sanity (no dx,dy)
-    if debug:
+    if debug and not is_epsf:
         psf_cut_preview = make_psf_cut(0.0, 0.0)
         dprint(f"PSF oversampling factor (OVERSAMP) = {oversamp}")
 
@@ -1255,6 +1268,9 @@ def analyze_file(
     # Model is: image [MJy/sr] = amplitude_MJysr * PSF_det [dimensionless]
     H, W = data.shape
     psf_cut0 = make_psf_cut(0.0, 0.0)  # [1/sr] on detector grid (no shift)
+    if is_epsf:
+        # The archive table has unit sum on the oversampled grid.
+        psf_det_sum = 1.0 / oversamp**2
     # If psf_det_sum not set (e.g., debug==False), compute it here from psf_cut0
     if psf_det_sum is None:
         psf_det_sum = float(np.nansum(psf_cut0))

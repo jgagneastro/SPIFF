@@ -21,6 +21,7 @@ import json as _json
 
 from typing import Optional, Any
 
+from .spherex_pixel_mask import isolated_negative_mask
 from .spherex_psf_selection import render_spherex_epsf, select_spherex_epsf, select_spherex_psf
 
 try:
@@ -604,6 +605,11 @@ def analyze_file(
         bit(MP['NONLINEAR']) | bit(MP['PERSIST'])
     )
     mask_full = (cut_flags_full.astype(np.uint32) & BAD_BITS) != 0
+    # A detector defect can carry only SOURCE. Do not veto real source cores.
+    negative_full = isolated_negative_mask(cut_img_full, cut_var_full, mask_full)
+    mask_full |= negative_full
+    if np.any(negative_full):
+        dprint(f"[masking] rejected {negative_full.sum()} isolated negative detector pixels")
 
     BAD_BITS_BCG = (
         bit(MP['OVERFLOW']) | bit(MP['SUR_ERROR']) |
@@ -650,7 +656,7 @@ def analyze_file(
     if debug:
         source_bit = bit(MP['SOURCE']) | bit(MP['OUTLIER'])
         n_source = int(np.sum((cut_flags_full.astype(np.uint32) & source_bit) != 0))
-        dprint(f"Pixels with SOURCE or OUTLIER flag in cutout: {n_source} (kept for fit)")
+        dprint(f"Pixels with SOURCE or OUTLIER flag in cutout: {n_source} (eligible for fit)")
 
     # Background from a box around the target. If the initial box is fully masked,
     # try doubling the side length up to 2 times (i.e., 1x, 2x, 4x).
@@ -1081,14 +1087,16 @@ def analyze_file(
     xcut = xcut_full - x_min
     ycut = ycut_full - y_min
 
+    # Keep the numerical veto even if an automatic retry disables flag masking.
+    negative_mask = negative_full[y_min:y_max, x_min:x_max]
     # Recompute mask and weights on the fit window
     if no_masking:
         # Disable *only* PSF-fit masking based on flags (BCG subtraction masking above is unchanged)
-        mask = np.zeros_like(cut_flags, dtype=bool)
+        mask = negative_mask
         if debug:
             dprint("[masking] --no-masking enabled: ignoring all flag-based masking in PSF fit window")
     else:
-        mask = (cut_flags.astype(np.uint32) & BAD_BITS) != 0
+        mask = mask_full[y_min:y_max, x_min:x_max]
 
     YY, XX = np.indices(data.shape)
     r2 = (XX - xcut)**2 + (YY - ycut)**2
@@ -1102,7 +1110,7 @@ def analyze_file(
     if (not bool(no_masking)) and (not np.any(fit_mask)) and np.any(radmask) and np.any(np.isfinite(data)):
         dprint("[masking] auto-toggle: PSF-fit region fully masked by flags; enabling --no-masking and retrying PSF fit masking")
         no_masking = True
-        mask = np.zeros_like(cut_flags, dtype=bool)
+        mask = negative_mask
         fit_mask = (~mask) & radmask & np.isfinite(ivar) & (ivar > 0) & np.isfinite(data)
 
     #Set data to zero where NaN to avoid NaNs winning over fit_mask
@@ -1112,7 +1120,7 @@ def analyze_file(
     # Fit-window bookkeeping for CSV
     n_total_in_fit = int(fit_mask.size)
     n_used_in_fit = int(np.sum(fit_mask))
-    n_flagged_in_fit = int(np.sum(mask & radmask)) if not no_masking else 0
+    n_flagged_in_fit = int(np.sum(mask & radmask))
 
     if debug:
         dprint(f"Fit window shape: {data.shape} (y:[{y_min}:{y_max}), x:[{x_min}:{x_max}))")
@@ -1286,7 +1294,7 @@ def analyze_file(
 
     # Robust flux estimate with inverse-variance weighting (mask out flagged pixels)
     if not np.any(fit_mask):
-        fit_mask = np.isfinite(data)
+        return _abort_with_nans("No usable detector samples in the PSF fit region")
     P   = psf_cut0[fit_mask]
     D   = data[fit_mask]             # [MJy/sr]
     Wgt = ivar[fit_mask]             # 1 / (MJy/sr)^2
